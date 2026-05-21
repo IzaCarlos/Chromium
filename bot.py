@@ -12,6 +12,7 @@ import asyncio
 import time
 import contextlib
 import aiohttp
+import health
 from config import shared_config
 from database.core import db
 from utils.logger import get_logger
@@ -283,6 +284,7 @@ class Chromium(commands.AutoShardedBot):
 
 # Bot Instance
 bot = Chromium()
+health.attach(bot)
 
 @bot.event
 async def on_shard_connect(shard_id):
