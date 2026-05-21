@@ -2,9 +2,10 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 from typing import Literal
-from database.queries import get_guild_settings, upsert_guild_settings
+from database.queries import get_guild_settings, upsert_guild_settings, delete_guild_settings
 from utils.embed_builder import EmbedBuilder
 from utils.permissions import MODULE_PERMISSIONS, PERMISSION_DISPLAY_NAMES
+from utils.views import ConfirmationView
 
 # List of all available modules for autocomplete/validation
 MODULES = [
@@ -185,13 +186,13 @@ class LogManagement(commands.Cog):
     @app_commands.guild_only()
     @app_commands.checks.has_permissions(manage_guild=True)
     async def module_info(self, interaction: discord.Interaction, module: str):
+        await interaction.response.defer(ephemeral=True)
         if module not in MODULES:
-            await interaction.response.send_message(
+            await interaction.edit_original_response(
                 embed=EmbedBuilder.error(
                     "Module Not Found",
                     f"`{module}` is not a valid module.\n\n**Troubleshooting:**\n• Use the autocomplete suggestions\n• Run `/log list` to see all modules"
-                ),
-                ephemeral=True
+                )
             )
             return
         
@@ -218,7 +219,7 @@ class LogManagement(commands.Cog):
                 ("Default Channel", info.get("channel", "server-logs"), True)
             ]
         )
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+        await interaction.edit_original_response(embed=embed)
     
     @module_info.autocomplete('module')
     async def module_info_autocomplete(self, interaction: discord.Interaction, current: str):
@@ -347,16 +348,17 @@ class LogManagement(commands.Cog):
     @app_commands.checks.has_permissions(manage_guild=True)
     @app_commands.checks.cooldown(1, 10, key=lambda i: (i.guild_id, i.user.id))
     async def change_log_channel(self, interaction: discord.Interaction, channel: discord.TextChannel):
+        await interaction.response.defer(ephemeral=True)
         res = await get_guild_settings(interaction.guild_id)
         log_id = res[0]
         
         # Check if configured
         if not log_id:
-             await interaction.response.send_message(
+            await interaction.response.edit_message(
                 embed=EmbedBuilder.error("Not Configured", "This server does not have Chromium configured! Run `/setup` first."),
                 ephemeral=True
             )
-             return
+            return
 
         # Check if Simple or Complex
         # In simple setup, log_id, msg_id, and mem_id are usually the same (or at least log_id is the main driver).
@@ -369,7 +371,7 @@ class LogManagement(commands.Cog):
         is_simple = len(ids) == 1
         
         if not is_simple:
-            await interaction.response.send_message(
+            await interaction.response.edit_message(
                 embed=EmbedBuilder.error(
                     "Complex Setup Detected", 
                     "This server uses a custom/complex channel configuration.\n"
@@ -383,7 +385,7 @@ class LogManagement(commands.Cog):
         # Create Webhook for the new channel to maintain webhook functionality
         webhook_url = None
         try:
-             # Prepare Avatar
+            # Prepare Avatar
             avatar_bytes = None
             if self.bot.user.display_avatar:
                 avatar_bytes = await self.bot.user.display_avatar.read()
@@ -405,7 +407,7 @@ class LogManagement(commands.Cog):
             member_webhook_url=webhook_url
         )
         
-        await interaction.response.send_message(
+        await interaction.response.edit_message(
             embed=EmbedBuilder.success(
                 "Channel Updated",
                 f"All logging has been moved to {channel.mention}."
@@ -417,6 +419,55 @@ class LogManagement(commands.Cog):
             f"**{interaction.user.mention}** redirected all logging channels to {channel.mention}."
         )
         await self._send_config_log(interaction.guild, embed)
+
+    @log_group.command(name="delete", description="Soft delete the guild logging setup and pause all log activity")
+    @app_commands.guild_only()
+    @app_commands.checks.has_permissions(manage_guild=True)
+    @app_commands.checks.cooldown(1, 40, key=lambda i: (i.guild_id, i.user.id))
+    async def delete_logs(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        res = await get_guild_settings(interaction.guild_id)
+        log_id = res[0]
+
+        if not log_id:
+            await interaction.followup.send(
+                embed=EmbedBuilder.error("Not Configured", "This server does not have Chromium configured! Run `/setup` first."),
+                ephemeral=True
+            )
+            return
+
+        view = ConfirmationView(author_id=interaction.user.id, timeout=180.0)
+        embed = EmbedBuilder.warning(
+            "Confirm Deletion",
+            "This will soft-delete the current logging configuration and pause all log activity for this guild. "
+            "If you want the bot to log again, you will need to run `/setup` again."
+        )
+        await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+        await view.wait()
+
+        if view.value is not True:
+            await interaction.followup.send(
+                embed=EmbedBuilder.info("Cancelled", "Soft delete cancelled. Logging remains active."),
+                ephemeral=True
+            )
+            return
+
+        before_embed = EmbedBuilder.warning(
+            "⚙️ Configuration Soft-Deleted",
+            f"**{interaction.user.mention}** has soft-deleted this server's logging configuration. Logging is now paused."
+        )
+        await self._send_config_log(interaction.guild, before_embed)
+        await delete_guild_settings(interaction.guild_id)
+
+        await interaction.followup.send(
+            embed=EmbedBuilder.success(
+                "Logging Paused",
+                "The server's logging setup has been soft-deleted and log activity is now paused. "
+                "Run `/setup` to restore logging."
+            ),
+            ephemeral=True
+        )
+
 
 async def setup(bot: commands.Bot):
     await bot.add_cog(LogManagement(bot))
