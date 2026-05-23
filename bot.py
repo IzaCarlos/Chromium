@@ -3,6 +3,8 @@
 #    © 2024-2026  Iza Carlos (Aka Carlos E.)
 #    Licensed under the GNU Affero General Public License v3.0
 
+from turtle import delay
+
 import discord
 from discord.ext import commands
 import os
@@ -149,7 +151,7 @@ class Chromium(commands.AutoShardedBot):
             self, 
             custom_metrics_callback=lambda: {"total_logs": self.cached_total_logs}
         )
-        asyncio.create_task(monitor.run_forever())
+        asyncio.create_task(self._delayed_monitor_start(monitor, 7.0))
         
         # Start config polling
         self.config_sync = ConfigSync(
@@ -158,7 +160,7 @@ class Chromium(commands.AutoShardedBot):
             bot=self,
             on_maintenance_cleared=self._push_initial_state,
         )
-        asyncio.create_task(self.config_sync.run_forever())
+        asyncio.create_task(self._delayed_config_sync_start(self.config_sync, 7.0))
 
         # Register global checks
         self.tree.interaction_check = self.global_config_check
@@ -281,6 +283,16 @@ class Chromium(commands.AutoShardedBot):
     async def close(self):
         # Note: Logic moved to graceful_shutdown primarily, this is just a super call wrapper now
         await super().close()
+
+    async def _delayed_monitor_start(self, monitor, delay: float):
+        """Start the BotMonitor after a delay to avoid startup spike."""
+        await asyncio.sleep(delay)
+        await monitor.run_forever()
+
+    async def _delayed_config_sync_start(self, config_sync, delay: float):
+        """Start the ConfigSync after a delay to avoid startup spike."""
+        await asyncio.sleep(delay)
+        await config_sync.run_forever()
 
 # Bot Instance
 bot = Chromium()
