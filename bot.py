@@ -3,8 +3,6 @@
 #    © 2024-2026  Iza Carlos (Aka Carlos E.)
 #    Licensed under the GNU Affero General Public License v3.0
 
-from turtle import delay
-
 import discord
 from discord.ext import commands
 import os
