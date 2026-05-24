@@ -176,3 +176,19 @@ async def test_should_log_scenarios(mocker, mock_guild, mock_user, mock_channel,
     
     # Assert
     assert result == expected, f"Failed Scenario: {desc}"
+
+@pytest.mark.asyncio
+async def test_user_blacklist_does_not_block_channel_only_events(mocker, mock_guild, mock_channel):
+    """A user blacklist should not prevent unrelated channel-only events from logging."""
+    mock_channel.id = 200
+
+    mock_get_all = mocker.patch("logging_modules.base.get_all_list_items", new_callable=AsyncMock)
+    mock_get_all.return_value = [
+        {'guild_id': 1, 'list_type': 'blacklist', 'entity_type': 'user', 'entity_id': 100}
+    ]
+
+    bot = MagicMock()
+    logger = BaseLogger(bot)
+
+    result = await logger.should_log(mock_guild, user=None, channel=mock_channel)
+    assert result is True

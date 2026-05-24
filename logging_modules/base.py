@@ -37,6 +37,11 @@ class BaseLogger(commands.Cog):
                 if enabled_modules.get(normalized_cog) is False:
                     return False
 
+        # If there is no specific event subject, ignore blacklist/whitelist rules.
+        # This prevents user-only filters from blocking unrelated guild/channel events.
+        if user is None and channel is None:
+            return True
+
         # Fetch all list items for this guild
         items = await get_all_list_items(guild.id)
         
@@ -78,6 +83,7 @@ class BaseLogger(commands.Cog):
             
         # 2. User Blacklist
         if user and user.id in user_bl:
+            log.trace(f"[{self.module_name}] Blocked by user blacklist: {user.id}")
             return False
             
         # 3. Channel Whitelist
@@ -92,12 +98,14 @@ class BaseLogger(commands.Cog):
                     
         # 5. Channel Blacklist
         if channel and channel.id in channel_bl:
+            log.trace(f"[{self.module_name}] Blocked by channel blacklist: {channel.id}")
             return False
             
         # 6. Role Blacklist
         if user and isinstance(user, discord.Member):
              for role in user.roles:
                 if role.id in role_bl:
+                    log.trace(f"[{self.module_name}] Blocked by role blacklist: {role.id}")
                     return False
         
         # 7. Default
