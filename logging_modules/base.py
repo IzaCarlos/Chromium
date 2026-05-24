@@ -56,7 +56,8 @@ class BaseLogger(commands.Cog):
         channel_bl = set()
         channel_wl = set()
         
-        for item in items:
+        for row in items:
+            item = dict(row)
             # Robustness: Check for valid data
             if item.get('guild_id') != guild.id:
                 continue

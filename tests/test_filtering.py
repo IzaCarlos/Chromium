@@ -192,3 +192,35 @@ async def test_user_blacklist_does_not_block_channel_only_events(mocker, mock_gu
 
     result = await logger.should_log(mock_guild, user=None, channel=mock_channel)
     assert result is True
+
+
+@pytest.mark.asyncio
+async def test_should_log_with_sqlite_row_objects(mocker, mock_guild, mock_user, mock_channel):
+    """Verify should_log works when database returns actual sqlite3.Row or aiosqlite.Row objects."""
+    import sqlite3
+    
+    mock_user.id = 100
+    mock_channel.id = 200
+    mock_user.roles = []
+    
+    # Create an in-memory database to generate a real sqlite3.Row object
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    cur = conn.cursor()
+    cur.execute("CREATE TABLE temp_list (guild_id INT, list_type TEXT, entity_type TEXT, entity_id INT)")
+    cur.execute("INSERT INTO temp_list VALUES (1, 'blacklist', 'user', 100)")
+    conn.commit()
+    
+    cur.execute("SELECT * FROM temp_list")
+    rows = cur.fetchall()
+    conn.close()
+    
+    mock_get_all = mocker.patch("logging_modules.base.get_all_list_items", new_callable=AsyncMock)
+    mock_get_all.return_value = rows
+    
+    bot = MagicMock()
+    logger = BaseLogger(bot)
+    
+    # Act & Assert - Should block user 100 (returns False) and not raise AttributeError
+    result = await logger.should_log(mock_guild, user=mock_user, channel=mock_channel)
+    assert result is False
