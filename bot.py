@@ -43,7 +43,7 @@ class Chromium(commands.AutoShardedBot):
             intents=intents,
             help_command=None,
             max_messages=200, # Enough for on_message_edit before/after; default 1000 is wasteful
-            member_cache_flags=discord.MemberCacheFlags.joined(), # Only cache members as they join; avoids pre-loading full guild rosters
+            member_cache_flags=discord.MemberCacheFlags(joined=True), # Only cache members as they join; avoids pre-loading full guild rosters
             shard_count=shared_config.SHARD_COUNT if shared_config.SHARD_COUNT > 1 else None
         )
         self.start_time = time.time()
