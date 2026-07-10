@@ -11,6 +11,7 @@ import signal
 import asyncio
 import time
 import contextlib
+import re
 import aiohttp
 import health
 from config import shared_config
@@ -33,7 +34,6 @@ class Chromium(commands.AutoShardedBot):
         intents.members = True
         intents.message_content = True
         intents.voice_states = True
-        intents.presences = True # May or may not remove due to being obsolete/not used
         intents.emojis_and_stickers = True # Required for emoji updates
         intents.bans = True # Required for bans
         intents.guilds = True # Required for guild updates
@@ -42,6 +42,8 @@ class Chromium(commands.AutoShardedBot):
             command_prefix="cr!", # Fallback, we mainly use slash commands
             intents=intents,
             help_command=None,
+            max_messages=200, # Enough for on_message_edit before/after; default 1000 is wasteful
+            member_cache_flags=discord.MemberCacheFlags.joined(), # Only cache members as they join; avoids pre-loading full guild rosters
             shard_count=shared_config.SHARD_COUNT if shared_config.SHARD_COUNT > 1 else None
         )
         self.start_time = time.time()
@@ -69,7 +71,6 @@ class Chromium(commands.AutoShardedBot):
                     if hasattr(cmd, "binding"):
                         cog_class = cmd.binding.__class__.__name__.lower()
                         # Normalize CamelCase to snake_case
-                        import re
                         normalized = re.sub(r'(?<!^)(?=[A-Z])', '_', cmd.binding.__class__.__name__).lower()
                         # Strip common suffixes
                         for suffix in ["commands", "cog", "commandsgroup", "logger"]:
@@ -115,6 +116,8 @@ class Chromium(commands.AutoShardedBot):
         """
         # Start shared http session early so it's available for extensions
         self.http_session = aiohttp.ClientSession()
+        # Share the session with dashboard reporter to avoid a second connection pool
+        reporter._external_session = self.http_session
         
         # Initialize event queue for rate-limited API calls
         from utils.rate_limiter import init_event_queue
@@ -157,6 +160,7 @@ class Chromium(commands.AutoShardedBot):
             bot_id="chromium",
             bot=self,
             on_maintenance_cleared=self._push_initial_state,
+            session=self.http_session,  # share the bot's connection pool
         )
         asyncio.create_task(self._delayed_config_sync_start(self.config_sync, 7.0))
 
@@ -205,7 +209,6 @@ class Chromium(commands.AutoShardedBot):
         
         log.info(f"StartupSync: Checking {len(all_local_guilds)} local guilds for dashboard alignment...")
         
-        import re
         guilds_to_push = {}
         for g in all_local_guilds:
             try:

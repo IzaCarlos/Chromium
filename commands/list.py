@@ -6,6 +6,7 @@ from datetime import datetime
 from typing import List, Literal, Optional
 from database.queries import add_list_item, remove_list_item, get_list_items, search_list_items
 from utils.embed_builder import EmbedBuilder
+from logging_modules.base import invalidate_list_cache
 
 class List(commands.Cog):
     def __init__(self, bot: commands.Bot):
@@ -143,6 +144,7 @@ class List(commands.Cog):
         )
         
         if success:
+            invalidate_list_cache(interaction.guild_id)
             await interaction.followup.send(
                 embed=EmbedBuilder.success("Added", f"Added **{entity.name if hasattr(entity, 'name') else entity.display_name}** ({entity_type}) to {list_type}.")
             )
@@ -180,6 +182,7 @@ class List(commands.Cog):
         success = await remove_list_item(interaction.guild_id, list_type, entity_id)
         
         if success:
+             invalidate_list_cache(interaction.guild_id)
              await interaction.followup.send(
                 embed=EmbedBuilder.success("Removed", f"Removed item {query} from {list_type}.")
             )

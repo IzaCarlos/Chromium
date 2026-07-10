@@ -1,6 +1,7 @@
 from abc import ABC, abstractmethod
-import discord
 import re
+import time
+import discord
 from typing import Optional, Union, List
 from discord.ext import commands
 from database.queries import get_guild_settings, add_log, get_all_list_items
@@ -11,10 +12,38 @@ from utils.rate_limiter import send_with_backoff
 
 log = get_logger()
 
+# Pre-compiled pattern for CamelCase → snake_case conversion
+_CAMEL_RE = re.compile(r'(?<!^)(?=[A-Z])')
+
+# Simple TTL cache for blacklist/whitelist items — avoids a DB round-trip on every discord event.
+# guild_id → (monotonic_timestamp, list_of_rows)
+_LIST_CACHE: dict[int, tuple[float, list]] = {}
+_LIST_CACHE_TTL = 60.0  # seconds
+
+
+async def _get_list_items_cached(guild_id: int) -> list:
+    """Return cached list items for the guild, refreshing from DB when the TTL expires."""
+    now = time.monotonic()
+    entry = _LIST_CACHE.get(guild_id)
+    if entry is not None:
+        ts, items = entry
+        if now - ts < _LIST_CACHE_TTL:
+            return items
+    items = await get_all_list_items(guild_id)
+    _LIST_CACHE[guild_id] = (now, items)
+    return items
+
+
+def invalidate_list_cache(guild_id: int) -> None:
+    """Call this whenever a list item is added or removed so the cache doesn't serve stale data."""
+    _LIST_CACHE.pop(guild_id, None)
+
 class BaseLogger(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self.module_name = self.__class__.__name__
+        # Normalized once at construction; used by should_log, get_log_channel, log_event
+        self._normalized_name = _CAMEL_RE.sub('_', self.module_name).lower()
 
     async def should_log(self, guild: discord.Guild, user: Union[discord.User, discord.Member, None] = None, channel: Optional[discord.abc.GuildChannel] = None) -> bool:
         """
@@ -30,11 +59,10 @@ class BaseLogger(commands.Cog):
         """
         # 0 - Dashboard Global Module Toggle
         if hasattr(self.bot, "config_sync"):
-            normalized_cog = re.sub(r'(?<!^)(?=[A-Z])', '_', self.module_name).lower()
             guild_cfg = self.bot.config_sync.get(guild.id)
             if guild_cfg:
                 enabled_modules = guild_cfg.get("enabled_modules", {})
-                if enabled_modules.get(normalized_cog) is False:
+                if enabled_modules.get(self._normalized_name) is False:
                     return False
 
         # If there is no specific event subject, ignore blacklist/whitelist rules.
@@ -42,8 +70,8 @@ class BaseLogger(commands.Cog):
         if user is None and channel is None:
             return True
 
-        # Fetch all list items for this guild
-        items = await get_all_list_items(guild.id)
+        # Fetch all list items for this guild (TTL-cached to avoid a DB hit on every event)
+        items = await _get_list_items_cached(guild.id)
         
         if not items:
             return True
@@ -131,9 +159,7 @@ class BaseLogger(commands.Cog):
         log_id, msg_id, mem_id = res[0], res[1], res[2]
         enabled_modules = res[6]
         
-        import re
-        normalized_name = re.sub(r'(?<!^)(?=[A-Z])', '_', self.module_name).lower()
-        if not enabled_modules.get(normalized_name, False):
+        if not enabled_modules.get(self._normalized_name, False):
             return None
             
         # Routing Logic
@@ -181,19 +207,16 @@ class BaseLogger(commands.Cog):
             dash_enabled = dash_cfg.get("enabled_modules", {})
             dash_mode = dash_cfg.get("log_mode", "simple")
 
-            import re
-            normalized_name = re.sub(r'(?<!^)(?=[A-Z])', '_', self.module_name).lower()
-            
             # Module Enablement Check (Combined)
             # If the dashboard has config for this guild, it is the authority.
             # If the dashboard has NO config (empty dict), fall back to local DB only.
             if dash_cfg:
                 # Dashboard has config — use it as authority
-                if dash_enabled.get(normalized_name) is False:
+                if dash_enabled.get(self._normalized_name) is False:
                     log.trace(f"[{self.module_name}] Blocked: Disabled in Dashboard.")
                     return
                 # If dashboard doesn't mention this module, check local as fallback
-                if normalized_name not in dash_enabled:
+                if self._normalized_name not in dash_enabled:
                     if not local_enabled.get(self.module_name, False):
                         log.trace(f"[{self.module_name}] Blocked: Not in Dashboard, disabled in Local DB.")
                         return

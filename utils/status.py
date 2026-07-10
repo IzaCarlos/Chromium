@@ -42,7 +42,7 @@ logger = logging.getLogger(__name__)
 class StatusReporter:
     """Signs and sends status payloads to the dashboard server."""
 
-    def __init__(self, api_url: str, private_key_pem: str, bot_id: str):
+    def __init__(self, api_url: str, private_key_pem: str, bot_id: str, *, session: Optional[aiohttp.ClientSession] = None):
         api_url = api_url.rstrip("/")
         if not api_url.startswith(("http://", "https://")):
             api_url = f"http://{api_url}"
@@ -53,9 +53,12 @@ class StatusReporter:
             password=None,
         )
         self._session: Optional[aiohttp.ClientSession] = None
+        self._external_session: Optional[aiohttp.ClientSession] = session  # shared; not owned by us
 
     async def _get_session(self) -> aiohttp.ClientSession:
         """Re-use a single session for connection pooling."""
+        if self._external_session and not self._external_session.closed:
+            return self._external_session
         if self._session is None or self._session.closed:
             self._session = aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(total=10),
@@ -114,7 +117,8 @@ class StatusReporter:
         return False
 
     async def close(self):
-        if self._session and not self._session.closed:
+        # Only close the session if we own it (i.e., no external session was provided)
+        if self._external_session is None and self._session and not self._session.closed:
             await self._session.close()
 
 
@@ -230,6 +234,7 @@ class ConfigSync:
         *,
         interval: int = 60,
         on_maintenance_cleared=None,
+        session: Optional[aiohttp.ClientSession] = None,
     ):
         api_url = api_url.rstrip("/")
         if not api_url.startswith(("http://", "https://")):
@@ -241,19 +246,22 @@ class ConfigSync:
         self.interval = int(os.getenv("DASHBOARD_SYNC_INTERVAL", str(interval)))
         self._cache: Dict[str, Dict[str, Any]] = {}  # guild_id -> settings
         self._session: Optional[aiohttp.ClientSession] = None
+        self._external_session: Optional[aiohttp.ClientSession] = session  # shared; not owned by us
         self._last_sync: float = 0
         self.maintenance_mode: bool = False
         self._on_maintenance_cleared = on_maintenance_cleared
         self._config_etag: Optional[str] = None
         self._maintenance_etag: Optional[str] = None
+        # Auth header stored per-instance so it works with both owned and shared sessions
+        self._bot_token_header = {
+            "X-Bot-Token": os.getenv("DASHBOARD_BOT_SECRET", "molecular_internal_secret")
+        }
 
     async def _get_session(self) -> aiohttp.ClientSession:
+        if self._external_session and not self._external_session.closed:
+            return self._external_session
         if self._session is None or self._session.closed:
-            headers = {
-                "X-Bot-Token": os.getenv("DASHBOARD_BOT_SECRET", "molecular_internal_secret")
-            }
             self._session = aiohttp.ClientSession(
-                headers=headers,
                 timeout=aiohttp.ClientTimeout(total=10),
             )
         return self._session
@@ -269,7 +277,7 @@ class ConfigSync:
         try:
             session = await self._get_session()
             url = f"{self.api_url}/config/push/{self.bot_id}/{guild_id}"
-            async with session.post(url, json={"settings": settings}) as resp:
+            async with session.post(url, json={"settings": settings}, headers=self._bot_token_header) as resp:
                 if resp.status == 200:
                     logger.info("ConfigSync: Successfully pushed state for guild %s", guild_id)
                     # Update local cache to match what we just pushed
@@ -290,7 +298,7 @@ class ConfigSync:
         try:
             session = await self._get_session()
             url = f"{self.api_url}/config/sync/{self.bot_id}"
-            async with session.post(url, json={"guilds": guilds_data}) as resp:
+            async with session.post(url, json={"guilds": guilds_data}, headers=self._bot_token_header) as resp:
                 if resp.status == 200:
                     res_data = await resp.json()
                     logger.info(
@@ -313,7 +321,7 @@ class ConfigSync:
         try:
             session = await self._get_session()
             url = f"{self.api_url}/config/pull/{self.bot_id}/{guild_id}"
-            async with session.get(url) as resp:
+            async with session.get(url, headers=self._bot_token_header) as resp:
                 if resp.status == 200:
                     data = await resp.json()
                     settings = data.get("settings", {})
@@ -337,7 +345,7 @@ class ConfigSync:
             
             # Check maintenance status first with ETag support
             url_mt = f"{self.api_url}/config/maintenance"
-            headers_mt = {}
+            headers_mt = {**self._bot_token_header}
             if self._maintenance_etag:
                 headers_mt["If-None-Match"] = self._maintenance_etag
                 
@@ -360,7 +368,7 @@ class ConfigSync:
                 return
 
             url = f"{self.api_url}/config/pull_all/{self.bot_id}"
-            headers_pull = {}
+            headers_pull = {**self._bot_token_header}
             if self._config_etag:
                 headers_pull["If-None-Match"] = self._config_etag
 
@@ -408,5 +416,6 @@ class ConfigSync:
             await asyncio.sleep(self.interval)
 
     async def close(self):
-        if self._session and not self._session.closed:
+        # Only close the session if we own it (i.e., no external session was provided)
+        if self._external_session is None and self._session and not self._session.closed:
             await self._session.close()
