@@ -65,7 +65,7 @@ class Utility(commands.Cog):
 
         embed.set_footer(text=f"Chromium Core v1.4 | Shard: {interaction.guild.shard_id if interaction.guild else 0}")
         
-        await interaction.response.edit_message(embed=embed)
+        await interaction.followup.send(embed=embed)
 
 async def setup(bot: commands.Bot):
     await bot.add_cog(Utility(bot))
