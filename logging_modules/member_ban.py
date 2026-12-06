@@ -25,12 +25,14 @@ class MemberBan(BaseLogger):
         executor = None
         # Enriched Audit Log Lookup
         try:
-            async for entry in guild.audit_logs(limit=1, action=discord.AuditLogAction.ban):
+            async for entry in guild.audit_logs(limit=5, action=discord.AuditLogAction.ban):
                 if entry.target and entry.target.id == user.id:
-                    embed.add_field(name="Reason", value=entry.reason or "No reason provided", inline=False)
-                    embed.add_field(name="Banned By", value=entry.user.mention, inline=True)
-                    executor = entry.user
-                    break
+                    if abs((discord.utils.utcnow() - entry.created_at).total_seconds()) < 15:
+                        embed.add_field(name="Reason", value=(entry.reason or "No reason provided")[:1024], inline=False)
+                        if entry.user:
+                            embed.add_field(name="Banned By", value=entry.user.mention, inline=True)
+                            executor = entry.user
+                        break
         except discord.Forbidden:
             pass # Missing permission to view audit logs
             
@@ -55,10 +57,14 @@ class MemberBan(BaseLogger):
         )
 
         try:
-            async for entry in guild.audit_logs(limit=1, action=discord.AuditLogAction.unban):
+            async for entry in guild.audit_logs(limit=5, action=discord.AuditLogAction.unban):
                 if entry.target and entry.target.id == user.id:
-                    embed.add_field(name="Unbanned By", value=entry.user.mention, inline=True)
-                    break
+                    if abs((discord.utils.utcnow() - entry.created_at).total_seconds()) < 15:
+                        if entry.user:
+                            embed.add_field(name="Unbanned By", value=entry.user.mention, inline=True)
+                        if entry.reason:
+                            embed.add_field(name="Reason", value=entry.reason[:1024], inline=False)
+                        break
         except discord.Forbidden:
             pass
             

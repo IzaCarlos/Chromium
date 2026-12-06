@@ -1,3 +1,4 @@
+from collections import OrderedDict
 import discord
 from discord.ext import commands
 from .base import BaseLogger
@@ -6,18 +7,16 @@ from utils.embed_builder import EmbedBuilder
 class WebhookUpdate(BaseLogger):
     def __init__(self, bot: commands.Bot):
         super().__init__(bot)
-        self._webhook_cache = {}
+        self._webhook_cache: OrderedDict[tuple[int, int], dict] = OrderedDict()
+        self._max_cache_entries = 500
 
     def _snapshot(self, webhooks: list[discord.Webhook]):
-        """
-        Turn webhook objects into a simple comparable dict
-        """
+        """Turn webhook objects into a lightweight comparable dict (without storing tokens)."""
         return {
             wh.id: {
                 "name": wh.name,
                 "type": str(wh.type),
-                "url": wh.url if wh.type is discord.WebhookType.incoming else None,
-                "avatar": wh.avatar.url if wh.avatar else None,
+                "avatar": wh.avatar.key if wh.avatar else None,
                 "channel_id": wh.channel_id,
                 "guild_id": wh.guild_id,
                 "application_id": wh.application_id,
@@ -51,21 +50,32 @@ class WebhookUpdate(BaseLogger):
 
     @commands.Cog.listener()
     async def on_webhooks_update(self, channel: discord.TextChannel):
-        guild = channel.guild
+        guild = getattr(channel, "guild", None)
+        if not guild or not hasattr(channel, "webhooks"):
+            return
+
+        if not await self.should_log(guild, channel=channel):
+            return
 
         cache_key = (guild.id, channel.id)
 
-        # get previous state, fetch curr state and then diff
         before = self._webhook_cache.get(cache_key, {})
-        webhooks = await channel.webhooks()
+        try:
+            webhooks = await channel.webhooks()
+        except (discord.Forbidden, discord.HTTPException):
+            return
+
         after = self._snapshot(webhooks)
         diff = self._diff_webhooks(before, after)
 
-        # update cache immediately so we don't brick ourselves
+        # Bounded LRU-style cache update (works with plain dict or OrderedDict)
+        self._webhook_cache.pop(cache_key, None)
         self._webhook_cache[cache_key] = after
+        while len(self._webhook_cache) > self._max_cache_entries:
+            oldest_key = next(iter(self._webhook_cache))
+            self._webhook_cache.pop(oldest_key, None)
 
         if not any(diff.values()):
-            # nothing changed, Discord just sneezed
             return
 
         parts = []
@@ -89,6 +99,8 @@ class WebhookUpdate(BaseLogger):
             ))
 
         description = "\n\n".join(parts)
+        if len(description) > 4096:
+            description = description[:4093] + "..."
 
         embed = EmbedBuilder.warning(
             title=f"Webhooks changed in {channel.mention}",

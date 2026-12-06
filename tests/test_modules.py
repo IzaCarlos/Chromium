@@ -133,6 +133,7 @@ async def test_role_update_name_change(mocker, mock_guild):
     before_role.mentionable = after_role.mentionable = True
     before_role.permissions.value = after_role.permissions.value = 0
     
+    mocker.patch.object(cog, 'should_log', return_value=True)
     mock_log = mocker.patch.object(cog, 'log_event', new_callable=AsyncMock)
     
     await cog.on_guild_role_update(before_role, after_role)
@@ -187,6 +188,7 @@ async def test_role_update_perms_change(mocker, mock_guild):
     before_role.hoist = after_role.hoist
     before_role.mentionable = after_role.mentionable
     
+    mocker.patch.object(cog, 'should_log', return_value=True)
     mock_log = mocker.patch.object(cog, 'log_event', new_callable=AsyncMock)
     
     await cog.on_guild_role_update(before_role, after_role)
@@ -221,6 +223,7 @@ async def test_role_no_change(mocker, mock_guild):
     
     before_role.permissions.value = after_role.permissions.value = 8
     
+    mocker.patch.object(cog, 'should_log', return_value=True)
     mock_log = mocker.patch.object(cog, 'log_event', new_callable=AsyncMock)
     
     await cog.on_guild_role_update(before_role, after_role)
@@ -311,6 +314,7 @@ async def test_webhook_created_logs(mocker, mock_guild):
     # Now Discord "returns" one webhook
     channel.webhooks = AsyncMock(return_value=[fake_webhook])
 
+    mocker.patch.object(cog, "should_log", return_value=True)
     mock_log = mocker.patch.object(cog, "log_event", new_callable=AsyncMock)
 
     await cog.on_webhooks_update(channel)
@@ -428,3 +432,277 @@ def test_cleanup_expired():
     
     # Should be gone
     assert user_id not in suspicious_detector.trackers.get(guild_id, {})
+
+
+@pytest.mark.asyncio
+async def test_status_reporter_disabled_and_backoff(mocker):
+    from utils.status import StatusReporter, ConfigSync
+
+    disabled = StatusReporter(api_url=None, private_key_pem=None, bot_id="chromium")
+    assert disabled.enabled is False
+    assert await disabled.send({"x": 1}) is False
+
+    disabled_sync = ConfigSync(api_url=None, bot_id="chromium", bot=MagicMock())
+    assert disabled_sync.enabled is False
+    assert await disabled_sync.sync_all() is True
+
+
+@pytest.mark.asyncio
+async def test_emoji_update_rename_and_add(mocker, mock_guild):
+    from logging_modules.emoji_update import EmojiUpdate
+
+    cog = EmojiUpdate(MagicMock())
+    mocker.patch.object(cog, "should_log", return_value=True)
+    mock_log = mocker.patch.object(cog, "log_event", new_callable=AsyncMock)
+
+    e_old = MagicMock(spec=discord.Emoji)
+    e_old.id = 1
+    e_old.name = "old_name"
+    e_old.url = "https://cdn.discordapp.com/emojis/1.png"
+
+    e_new = MagicMock(spec=discord.Emoji)
+    e_new.id = 1
+    e_new.name = "new_name"
+    e_new.url = "https://cdn.discordapp.com/emojis/1.png"
+
+    await cog.on_guild_emojis_update(mock_guild, [e_old], [e_new])
+    mock_log.assert_called_once()
+    assert "Renamed" in mock_log.call_args[0][1].title
+
+
+@pytest.mark.asyncio
+async def test_guild_update_uncached_owner(mocker, mock_guild):
+    from logging_modules.guild_update import GuildUpdate
+
+    cog = GuildUpdate(MagicMock())
+    mocker.patch.object(cog, "should_log", return_value=True)
+    mock_log = mocker.patch.object(cog, "log_event", new_callable=AsyncMock)
+
+    before = MagicMock(spec=discord.Guild)
+    after = MagicMock(spec=discord.Guild)
+    before.name = after.name = "Test"
+    before.icon = after.icon = None
+    before.banner = after.banner = None
+    before.verification_level = after.verification_level = discord.VerificationLevel.low
+    before.afk_channel = after.afk_channel = None
+    before.afk_timeout = after.afk_timeout = 300
+    before.system_channel = after.system_channel = None
+    before.vanity_url_code = after.vanity_url_code = None
+    before.owner = None
+    after.owner = None
+    before.owner_id = 111
+    after.owner_id = 222
+    after.id = 1
+
+    await cog.on_guild_update(before, after)
+    mock_log.assert_called_once()
+    assert "<@111>" in mock_log.call_args[0][1].description
+
+
+@pytest.mark.asyncio
+async def test_member_kick_ignores_stale_audit_log(mocker, mock_guild, mock_user):
+    from datetime import timedelta
+    from logging_modules.member_kick import MemberKick
+
+    cog = MemberKick(MagicMock())
+    mocker.patch.object(cog, "should_log", return_value=True)
+    mocker.patch("logging_modules.member_kick.asyncio.sleep", new_callable=AsyncMock)
+    mock_log = mocker.patch.object(cog, "log_event", new_callable=AsyncMock)
+
+    stale_entry = MagicMock()
+    stale_entry.target = MagicMock(id=mock_user.id)
+    stale_entry.created_at = discord.utils.utcnow() - timedelta(minutes=10)
+
+    async def fake_audit_logs(**kwargs):
+        yield stale_entry
+
+    mock_guild.audit_logs = fake_audit_logs
+    mock_user.guild = mock_guild
+
+    await cog.on_member_remove(mock_user)
+    mock_log.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_message_delete_dm_ignored(mocker):
+    cog = MessageDelete(MagicMock())
+    msg = MagicMock(spec=discord.Message)
+    msg.guild = None
+    mock_should = mocker.patch.object(cog, "should_log", new_callable=AsyncMock)
+    await cog.on_message_delete(msg)
+    mock_should.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_message_edit_truncates_long_content(mocker, mock_guild, mock_user, mock_channel):
+    from logging_modules.message_edit import MessageEdit
+
+    cog = MessageEdit(MagicMock())
+    mocker.patch.object(cog, "should_log", return_value=True)
+    mock_log = mocker.patch.object(cog, "log_event", new_callable=AsyncMock)
+
+    mock_user.bot = False
+    before = MagicMock(spec=discord.Message)
+    after = MagicMock(spec=discord.Message)
+    before.author = after.author = mock_user
+    before.guild = after.guild = mock_guild
+    before.channel = after.channel = mock_channel
+    before.attachments = after.attachments = []
+    before.id = after.id = 999
+    after.jump_url = "https://discord.com/channels/1/2/999"
+    before.content = "a" * 2000
+    after.content = "b" * 2000
+
+    await cog.on_message_edit(before, after)
+    mock_log.assert_called_once()
+    embed = mock_log.call_args[0][1]
+    assert all(len(f.value) <= 1024 for f in embed.fields)
+
+
+@pytest.mark.asyncio
+async def test_member_leave_no_roles_non_empty(mocker, mock_guild, mock_user):
+    from logging_modules.member_leave import MemberLeave
+
+    cog = MemberLeave(MagicMock())
+    mocker.patch.object(cog, "should_log", return_value=True)
+    mock_log = mocker.patch.object(cog, "log_event", new_callable=AsyncMock)
+
+    mock_guild.member_count = None
+    mock_user.guild = mock_guild
+    mock_user.roles = []
+    mock_user.mention = "@User"
+
+    await cog.on_member_remove(mock_user)
+    mock_log.assert_called_once()
+    embed = mock_log.call_args[0][1]
+    roles_field = next(f for f in embed.fields if f.name == "Roles")
+    assert roles_field.value == "None"
+
+
+@pytest.mark.asyncio
+async def test_raw_message_delete_skips_cached_and_logs_uncached(mocker, mock_guild, mock_channel):
+    cog = MessageDelete(MagicMock())
+    cog.bot.get_guild = MagicMock(return_value=mock_guild)
+    mock_guild.get_channel_or_thread = MagicMock(return_value=mock_channel)
+    mocker.patch.object(cog, "should_log", return_value=True)
+    mock_log = mocker.patch.object(cog, "log_event", new_callable=AsyncMock)
+
+    cached_payload = MagicMock(spec=discord.RawMessageDeleteEvent)
+    cached_payload.cached_message = MagicMock()
+    cached_payload.guild_id = 1
+    await cog.on_raw_message_delete(cached_payload)
+    mock_log.assert_not_called()
+
+    uncached_payload = MagicMock(spec=discord.RawMessageDeleteEvent)
+    uncached_payload.cached_message = None
+    uncached_payload.guild_id = 1
+    uncached_payload.channel_id = 200
+    uncached_payload.message_id = 555
+    await cog.on_raw_message_delete(uncached_payload)
+    mock_log.assert_called_once()
+    assert "Uncached" in mock_log.call_args[0][1].description
+
+
+@pytest.mark.asyncio
+async def test_raw_message_edit_skips_bot_and_logs_user(mocker, mock_guild, mock_channel):
+    from logging_modules.message_edit import MessageEdit
+
+    cog = MessageEdit(MagicMock())
+    cog.bot.get_guild = MagicMock(return_value=mock_guild)
+    mock_guild.get_channel_or_thread = MagicMock(return_value=mock_channel)
+    mock_guild.get_member = MagicMock(return_value=None)
+    mocker.patch.object(cog, "should_log", return_value=True)
+    mock_log = mocker.patch.object(cog, "log_event", new_callable=AsyncMock)
+
+    payload = MagicMock(spec=discord.RawMessageUpdateEvent)
+    payload.cached_message = None
+    payload.guild_id = 1
+    payload.channel_id = 200
+    payload.message_id = 777
+    payload.data = {"content": "edited text", "author": {"id": "123", "bot": False}}
+
+    await cog.on_raw_message_edit(payload)
+    mock_log.assert_called_once()
+    assert "Uncached message edited" in mock_log.call_args[0][1].description
+
+
+@pytest.mark.asyncio
+async def test_emoji_stickers_and_soundboard(mocker, mock_guild):
+    from logging_modules.emoji_update import EmojiUpdate
+
+    cog = EmojiUpdate(MagicMock())
+    mocker.patch.object(cog, "should_log", return_value=True)
+    mock_log = mocker.patch.object(cog, "log_event", new_callable=AsyncMock)
+
+    s1 = MagicMock(spec=discord.GuildSticker)
+    s1.id = 10
+    s1.name = "wave"
+    s1.url = "https://cdn.discordapp.com/stickers/10.png"
+    await cog.on_guild_stickers_update(mock_guild, [], [s1])
+    assert mock_log.call_count == 1
+    assert mock_log.call_args[0][1].title == "Sticker Added"
+
+    sound = MagicMock(spec=discord.SoundboardSound)
+    sound.guild = mock_guild
+    sound.id = 20
+    sound.name = "airhorn"
+    sound.volume = 0.8
+    await cog.on_soundboard_sound_create(sound)
+    assert mock_log.call_count == 2
+    assert mock_log.call_args[0][1].title == "Soundboard Sound Added"
+
+
+@pytest.mark.asyncio
+async def test_automod_rule_and_action(mocker, mock_guild, mock_user, mock_channel):
+    from logging_modules.automod_update import AutomodUpdate
+
+    cog = AutomodUpdate(MagicMock())
+    mocker.patch.object(cog, "should_log", return_value=True)
+    mock_log = mocker.patch.object(cog, "log_event", new_callable=AsyncMock)
+
+    rule = MagicMock(spec=discord.AutoModRule)
+    rule.guild = mock_guild
+    rule.id = 1
+    rule.name = "No Slurs"
+    rule.enabled = True
+    rule.creator = mock_user
+    rule.trigger.type.name = "keyword"
+    await cog.on_automod_rule_create(rule)
+    assert mock_log.call_count == 1
+    assert mock_log.call_args[0][1].title == "AutoMod Rule Created"
+
+    action = MagicMock(spec=discord.AutoModAction)
+    action.guild = mock_guild
+    action.user_id = mock_user.id
+    action.channel_id = mock_channel.id
+    action.rule_id = 1
+    action.matched_keyword = "badword"
+    action.content = "badword here"
+    action.action.type.name = "block_message"
+    mock_guild.get_member = MagicMock(return_value=mock_user)
+    mock_guild.get_channel_or_thread = MagicMock(return_value=mock_channel)
+    await cog.on_automod_action(action)
+    assert mock_log.call_count == 2
+    assert mock_log.call_args[0][1].title == "AutoMod Triggered"
+
+
+@pytest.mark.asyncio
+async def test_member_join_boost_and_verification(mocker, mock_guild):
+    cog = MemberJoin(MagicMock())
+    mocker.patch.object(cog, "should_log", return_value=True)
+    mock_log = mocker.patch.object(cog, "log_event", new_callable=AsyncMock)
+
+    before = MagicMock(spec=discord.Member)
+    after = MagicMock(spec=discord.Member)
+    after.guild = mock_guild
+    after.id = 42
+    after.mention = "@Booster"
+    before.pending = True
+    after.pending = False
+    before.premium_since = None
+    after.premium_since = discord.utils.utcnow()
+
+    await cog.on_member_update(before, after)
+    assert mock_log.call_count == 2
+    assert mock_log.call_args_list[0][0][1].title == "Member Verified"
+    assert mock_log.call_args_list[1][0][1].title == "Server Boosted"

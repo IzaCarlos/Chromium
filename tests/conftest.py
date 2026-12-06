@@ -1,6 +1,13 @@
 import pytest
 import discord
 from unittest.mock import MagicMock, AsyncMock
+from logging_modules.base import clear_list_cache
+
+@pytest.fixture(autouse=True)
+def _reset_list_cache():
+    clear_list_cache()
+    yield
+    clear_list_cache()
 
 @pytest.fixture
 def mock_guild():

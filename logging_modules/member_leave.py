@@ -14,7 +14,9 @@ class MemberLeave(BaseLogger):
         description = f"{member.mention} {member.name} has left the server."
         
         roles = [r.mention for r in member.roles if r.name != "@everyone"]
-        roles = ", ".join(roles)
+        roles_str = ", ".join(roles) or "None"
+        if len(roles_str) > 1024:
+            roles_str = roles_str[:1021] + "..."
         
         embed = EmbedBuilder.error(
             title="Member Left",
@@ -22,8 +24,8 @@ class MemberLeave(BaseLogger):
             author=member,
             footer=f"ID: {member.id}",
             fields=[
-                ("Roles", roles, False),
-                ("Member Count", str(guild.member_count), True)
+                ("Roles", roles_str, False),
+                ("Member Count", str(guild.member_count) if guild.member_count is not None else "Unknown", True)
             ]
         )
         

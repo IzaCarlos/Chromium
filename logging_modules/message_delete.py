@@ -9,6 +9,9 @@ from database.queries import get_guild_settings
 class MessageDelete(BaseLogger):
     @commands.Cog.listener()
     async def on_message_delete(self, message: discord.Message):
+        if not message.guild:
+            return
+
         if not await self.should_log(message.guild, message.author, message.channel):
             return
 
@@ -16,9 +19,6 @@ class MessageDelete(BaseLogger):
             footer = " | (Bot)"
         else:
             footer = ""
-
-        if not message.guild:
-            return
 
         # Check if it was in a log channel
         is_log_channel = False
@@ -111,6 +111,9 @@ class MessageDelete(BaseLogger):
             description += "\n\n**Attachments:**\n"
             description += format_attachments(message.attachments)
 
+        if len(description) > 4096:
+            description = description[:4093] + "..."
+
         embed = EmbedBuilder.error(
             title="Message Deleted",
             description=description,
@@ -129,7 +132,12 @@ class MessageDelete(BaseLogger):
             return
             
         channel = messages[0].channel
-        guild = channel.guild
+        guild = getattr(channel, "guild", None)
+        if not guild:
+            return
+
+        if not await self.should_log(guild, channel=channel):
+            return
         count = len(messages)
         
         is_log_channel = False
@@ -148,7 +156,7 @@ class MessageDelete(BaseLogger):
         try:
             await asyncio.sleep(0.5) # Give audit log a moment
             async for entry in guild.audit_logs(limit=3, action=discord.AuditLogAction.message_bulk_delete):
-                if entry.extra.count == count and entry.target.id == channel.id:
+                if getattr(entry.extra, "count", None) == count and getattr(entry.target, "id", None) == channel.id:
                     if (discord.utils.utcnow() - entry.created_at).total_seconds() < 10:
                         executor = entry.user
                         reason = entry.reason
@@ -178,6 +186,53 @@ class MessageDelete(BaseLogger):
         # There was a todo here but due to limitations (and my inability to do shit right) it will not be implemented
         
         await self.log_event(guild, embed, suspicious=is_log_channel)
+
+    @commands.Cog.listener()
+    async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent):
+        if payload.cached_message is not None or not payload.guild_id:
+            return
+        guild = self.bot.get_guild(payload.guild_id)
+        if not guild:
+            return
+        channel = guild.get_channel_or_thread(payload.channel_id)
+        if not await self.should_log(guild, channel=channel):
+            return
+
+        is_log_channel = False
+        try:
+            res = await get_guild_settings(guild.id)
+            if res and res[0]:
+                is_log_channel = payload.channel_id in {res[0], res[1], res[2]}
+        except Exception:
+            pass
+
+        ch_mention = channel.mention if channel else f"<#{payload.channel_id}>"
+        prefix = "**⚠️ WARNING: Uncached log entry deleted in " if is_log_channel else "**Uncached message deleted in "
+        embed = EmbedBuilder.error(
+            title="Message Deleted",
+            description=f"{prefix}{ch_mention}**\n*(Message was outside cache; content unavailable)*",
+            footer=f"Channel ID: {payload.channel_id} | Message ID: {payload.message_id}"
+        )
+        await self.log_event(guild, embed, suspicious=is_log_channel)
+
+    @commands.Cog.listener()
+    async def on_raw_bulk_message_delete(self, payload: discord.RawBulkMessageDeleteEvent):
+        if payload.cached_messages or not payload.guild_id:
+            return
+        guild = self.bot.get_guild(payload.guild_id)
+        if not guild:
+            return
+        channel = guild.get_channel_or_thread(payload.channel_id)
+        if not await self.should_log(guild, channel=channel):
+            return
+
+        ch_mention = channel.mention if channel else f"<#{payload.channel_id}>"
+        embed = EmbedBuilder.error(
+            title="Bulk Message Delete",
+            description=f"**{len(payload.message_ids)} uncached messages were bulk deleted in {ch_mention}**",
+            footer=f"Channel ID: {payload.channel_id}"
+        )
+        await self.log_event(guild, embed)
 
 async def setup(bot: commands.Bot):
     await bot.add_cog(MessageDelete(bot))

@@ -42,18 +42,27 @@ logger = logging.getLogger(__name__)
 class StatusReporter:
     """Signs and sends status payloads to the dashboard server."""
 
-    def __init__(self, api_url: str, private_key_pem: str, bot_id: str, *, session: Optional[aiohttp.ClientSession] = None):
+    def __init__(self, api_url: Optional[str], private_key_pem: Optional[str], bot_id: str, *, session: Optional[aiohttp.ClientSession] = None):
+        self.bot_id = bot_id
+        self._session: Optional[aiohttp.ClientSession] = None
+        self._external_session: Optional[aiohttp.ClientSession] = session  # shared; not owned by us
+        self._consecutive_failures: int = 0
+
+        if not api_url or not private_key_pem:
+            self.enabled = False
+            self.api_url = ""
+            self._private_key = None
+            return
+
+        self.enabled = True
         api_url = api_url.rstrip("/")
         if not api_url.startswith(("http://", "https://")):
             api_url = f"http://{api_url}"
         self.api_url = api_url
-        self.bot_id = bot_id
         self._private_key = serialization.load_pem_private_key(
             private_key_pem.encode() if isinstance(private_key_pem, str) else private_key_pem,
             password=None,
         )
-        self._session: Optional[aiohttp.ClientSession] = None
-        self._external_session: Optional[aiohttp.ClientSession] = session  # shared; not owned by us
 
     async def _get_session(self) -> aiohttp.ClientSession:
         """Re-use a single session for connection pooling."""
@@ -80,9 +89,15 @@ class StatusReporter:
 
     async def send(self, data: dict, *, max_retries: int = 3) -> bool:
         """
-        Send a status update.  Returns True on success, False on failure.
+        Send a status update. Returns True on success, False on failure.
         Never raises — safe to fire-and-forget.
         """
+        if not self.enabled:
+            return False
+
+        # When already disconnected, probe once per cycle instead of retrying 3x
+        attempts = 1 if self._consecutive_failures > 0 else max_retries
+
         payload = {
             "bot_id": self.bot_id,
             "timestamp": time.time(),
@@ -90,30 +105,36 @@ class StatusReporter:
             "signature": self._sign(data),
         }
 
-        for attempt in range(max_retries):
+        last_err = None
+        for attempt in range(attempts):
             try:
                 session = await self._get_session()
                 async with session.post(
                     f"{self.api_url}/status/update", json=payload,
                 ) as resp:
                     if resp.status == 200:
+                        if self._consecutive_failures > 0:
+                            logger.info("Dashboard connection restored for %s after %d failed cycle(s).", self.bot_id, self._consecutive_failures)
+                        self._consecutive_failures = 0
                         logger.debug("Status sent for %s", self.bot_id)
                         return True
                     body = await resp.text()
-                    logger.warning(
-                        "Attempt %d/%d failed (%d): %s",
-                        attempt + 1, max_retries, resp.status, body,
-                    )
+                    last_err = f"HTTP {resp.status}: {body}"
+                    if self._consecutive_failures == 0:
+                        logger.warning("Attempt %d/%d failed (%d): %s", attempt + 1, attempts, resp.status, body)
             except Exception as exc:
-                logger.warning(
-                    "Attempt %d/%d connection error: %s",
-                    attempt + 1, max_retries, exc,
-                )
+                last_err = str(exc)
+                if self._consecutive_failures == 0:
+                    logger.warning("Attempt %d/%d connection error: %s", attempt + 1, attempts, exc)
 
-            if attempt < max_retries - 1:
-                await asyncio.sleep(2 ** attempt)  # 1s, 2s
+            if attempt < attempts - 1:
+                await asyncio.sleep(2 ** attempt)
 
-        logger.error("All %d attempts failed for %s — skipping.", max_retries, self.bot_id)
+        self._consecutive_failures += 1
+        if self._consecutive_failures == 1:
+            logger.error("Dashboard unreachable for %s (%s) — backing off.", self.bot_id, last_err)
+        else:
+            logger.debug("Dashboard still unreachable for %s (failure #%d): %s", self.bot_id, self._consecutive_failures, last_err)
         return False
 
     async def close(self):
@@ -144,13 +165,23 @@ class BotMonitor:
 
     async def run_forever(self):
         """Launch the metric loop. Never raises."""
+        if not self.reporter.enabled:
+            logger.info("StatusReporter disabled (missing DASHBOARD_URL or RSA_PRIVATE_KEY).")
+            return
         await asyncio.sleep(15)  # Warm up cache
+        backoff = self.interval
+        max_backoff = max(self.interval * 5, 300)
         while True:
             try:
-                await self.reporter.send(self._collect_all())
+                ok = await self.reporter.send(self._collect_all())
+                if ok:
+                    backoff = self.interval
+                else:
+                    backoff = min(backoff * 2, max_backoff)
             except Exception as exc:
                 logger.error("Metric loop error: %s", exc)
-            await asyncio.sleep(self.interval)
+                backoff = min(backoff * 2, max_backoff)
+            await asyncio.sleep(backoff)
 
     def _collect_all(self) -> Dict[str, Any]:
         uptime = time.monotonic() - self._start_time
@@ -228,7 +259,7 @@ class ConfigSync:
 
     def __init__(
         self,
-        api_url: str,
+        api_url: Optional[str],
         bot_id: str,
         bot: "discord.Bot | discord.AutoShardedBot",
         *,
@@ -236,13 +267,8 @@ class ConfigSync:
         on_maintenance_cleared=None,
         session: Optional[aiohttp.ClientSession] = None,
     ):
-        api_url = api_url.rstrip("/")
-        if not api_url.startswith(("http://", "https://")):
-            api_url = f"http://{api_url}"
-        self.api_url = api_url
         self.bot_id = bot_id
         self.bot = bot
-        # Support configuring sync interval via environment variable, defaulting to a highly optimized 60 seconds
         self.interval = int(os.getenv("DASHBOARD_SYNC_INTERVAL", str(interval)))
         self._cache: Dict[str, Dict[str, Any]] = {}  # guild_id -> settings
         self._session: Optional[aiohttp.ClientSession] = None
@@ -252,10 +278,21 @@ class ConfigSync:
         self._on_maintenance_cleared = on_maintenance_cleared
         self._config_etag: Optional[str] = None
         self._maintenance_etag: Optional[str] = None
-        # Auth header stored per-instance so it works with both owned and shared sessions
+        self._consecutive_failures: int = 0
         self._bot_token_header = {
             "X-Bot-Token": os.getenv("DASHBOARD_BOT_SECRET", "molecular_internal_secret")
         }
+
+        if not api_url:
+            self.enabled = False
+            self.api_url = ""
+            return
+
+        self.enabled = True
+        api_url = api_url.rstrip("/")
+        if not api_url.startswith(("http://", "https://")):
+            api_url = f"http://{api_url}"
+        self.api_url = api_url
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._external_session and not self._external_session.closed:
@@ -333,10 +370,10 @@ class ConfigSync:
             logger.warning("Config pull failed for guild %s: %s", guild_id, exc)
         return self._cache.get(str(guild_id), {})
 
-    async def sync_all(self):
-        """Bulk pull config for all guilds."""
-        if not self.bot.is_ready():
-            return
+    async def sync_all(self) -> bool:
+        """Bulk pull config for all guilds. Returns True if reachable, False on connection error."""
+        if not self.enabled or not self.bot.is_ready():
+            return True
 
         was_in_maintenance = self.maintenance_mode
 
@@ -351,7 +388,6 @@ class ConfigSync:
                 
             async with session.get(url_mt, headers=headers_mt) as resp_mt:
                 if resp_mt.status == 304:
-                    # Maintenance status has not changed
                     pass
                 elif resp_mt.status == 200:
                     mt_data = await resp_mt.json()
@@ -362,10 +398,13 @@ class ConfigSync:
                     self._maintenance_etag = resp_mt.headers.get("ETag")
             
             if self.maintenance_mode:
-                if self._last_sync != -1: # Log only once
+                if self._consecutive_failures > 0:
+                    logger.info("ConfigSync: Dashboard connection restored (maintenance mode).")
+                    self._consecutive_failures = 0
+                if self._last_sync != -1:
                     logger.warning("ConfigSync: Dashboard is in MAINTENANCE mode. Bypassing dashboard settings.")
                     self._last_sync = -1 
-                return
+                return True
 
             url = f"{self.api_url}/config/pull_all/{self.bot_id}"
             headers_pull = {**self._bot_token_header}
@@ -374,46 +413,59 @@ class ConfigSync:
 
             async with session.get(url, headers=headers_pull) as resp:
                 if resp.status == 304:
-                    # ETag matches! Config is completely unchanged.
                     self._last_sync = time.monotonic()
                     logger.debug("ConfigSync: ETag match (304) — local cache is already up-to-date.")
                 elif resp.status == 200:
                     data = await resp.json()
-                    # Keep local cache clean by replacing it entirely
                     self._cache = data
                     self._config_etag = resp.headers.get("ETag")
-                    
                     self._last_sync = time.monotonic()
                     logger.info(
                         "ConfigSync: Successfully synced config for %d guilds for bot '%s'",
                         len(data), self.bot_id,
                     )
-                    
-                    # If we just left maintenance, fire the callback so the bot
-                    # can re-seed any missing guilds into the dashboard.
                     if was_in_maintenance and self._on_maintenance_cleared:
                         logger.info("ConfigSync: Maintenance cleared — triggering re-seed.")
                         try:
                             asyncio.create_task(self._on_maintenance_cleared())
                         except Exception as exc:
                             logger.error("ConfigSync: Re-seed callback failed: %s", exc)
-
                 elif resp.status == 418:
                     self.maintenance_mode = True
                 else:
                     logger.debug("Bulk config pull returned %d", resp.status)
+
+            if self._consecutive_failures > 0:
+                logger.info("ConfigSync: Dashboard connection restored after %d failed cycle(s).", self._consecutive_failures)
+            self._consecutive_failures = 0
+            return True
         except Exception as exc:
-            logger.warning("Bulk config pull failed: %s", exc)
+            self._consecutive_failures += 1
+            if self._consecutive_failures == 1:
+                logger.warning("ConfigSync: Dashboard unreachable (%s) — backing off.", exc)
+            else:
+                logger.debug("ConfigSync: Bulk config pull failed (failure #%d): %s", self._consecutive_failures, exc)
+            return False
 
     async def run_forever(self):
         """Background loop. Never raises."""
+        if not self.enabled:
+            logger.info("ConfigSync disabled (missing DASHBOARD_URL).")
+            return
         await asyncio.sleep(5)  # Wait for bot to be ready
+        backoff = self.interval
+        max_backoff = max(self.interval * 5, 300)
         while True:
             try:
-                await self.sync_all()
+                ok = await self.sync_all()
+                if ok:
+                    backoff = self.interval
+                else:
+                    backoff = min(backoff * 2, max_backoff)
             except Exception as exc:
                 logger.error("ConfigSync loop error: %s", exc)
-            await asyncio.sleep(self.interval)
+                backoff = min(backoff * 2, max_backoff)
+            await asyncio.sleep(backoff)
 
     async def close(self):
         # Only close the session if we own it (i.e., no external session was provided)

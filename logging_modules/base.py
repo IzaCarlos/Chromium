@@ -15,10 +15,45 @@ log = get_logger()
 # Pre-compiled pattern for CamelCase → snake_case conversion
 _CAMEL_RE = re.compile(r'(?<!^)(?=[A-Z])')
 
+_MESSAGE_MODULES = frozenset({"MessageDelete", "MessageEdit"})
+_MEMBER_MODULES = frozenset({
+    "MemberJoin", "MemberLeave", "MemberBan", "VoiceState",
+    "NicknameUpdate", "MemberKick", "TimeoutUpdate",
+})
+
+
+def _clamp_embed(embed: discord.Embed) -> None:
+    """Clamp embed fields and text to Discord API limits."""
+    if embed.title and len(embed.title) > 256:
+        embed.title = embed.title[:253] + "..."
+    if embed.description and len(embed.description) > 4096:
+        embed.description = embed.description[:4093] + "..."
+    for idx, field in enumerate(embed.fields):
+        name = (field.name or "\u200b")[:256]
+        val = field.value if field.value else "\u200b"
+        if len(val) > 1024:
+            val = val[:1021] + "..."
+        if name != field.name or val != field.value:
+            embed.set_field_at(idx, name=name, value=val, inline=field.inline)
+
 # Simple TTL cache for blacklist/whitelist items — avoids a DB round-trip on every discord event.
 # guild_id → (monotonic_timestamp, list_of_rows)
 _LIST_CACHE: dict[int, tuple[float, list]] = {}
 _LIST_CACHE_TTL = 60.0  # seconds
+_LIST_CACHE_MAX_SIZE = 512
+
+
+def prune_list_cache() -> None:
+    """Remove expired entries from _LIST_CACHE to bound memory."""
+    now = time.monotonic()
+    expired = [gid for gid, (ts, _) in _LIST_CACHE.items() if now - ts >= _LIST_CACHE_TTL]
+    for gid in expired:
+        _LIST_CACHE.pop(gid, None)
+
+
+def clear_list_cache() -> None:
+    """Clear all cached list items."""
+    _LIST_CACHE.clear()
 
 
 async def _get_list_items_cached(guild_id: int) -> list:
@@ -29,6 +64,8 @@ async def _get_list_items_cached(guild_id: int) -> list:
         ts, items = entry
         if now - ts < _LIST_CACHE_TTL:
             return items
+    if len(_LIST_CACHE) >= _LIST_CACHE_MAX_SIZE:
+        prune_list_cache()
     items = await get_all_list_items(guild_id)
     _LIST_CACHE[guild_id] = (now, items)
     return items
@@ -140,123 +177,85 @@ class BaseLogger(commands.Cog):
         # 7. Default
         return True
 
-    async def get_log_channel(self, guild: discord.Guild) -> Optional[discord.TextChannel]:
-        # 1. Prefer Dashboard Log Channel
-        if hasattr(self.bot, "config_sync"):
-            guild_cfg = self.bot.config_sync.get(guild.id)
-            if guild_cfg:
-                dashboard_log_id = guild_cfg.get("log_channel_id")
-                if dashboard_log_id:
-                    channel = guild.get_channel(int(dashboard_log_id))
-                    if channel:
-                        return channel
+    def _is_module_enabled(self, local_enabled: dict, dash_cfg: dict) -> bool:
+        if dash_cfg:
+            dash_enabled = dash_cfg.get("enabled_modules", {})
+            if dash_enabled.get(self._normalized_name) is False:
+                return False
+            if self._normalized_name not in dash_enabled:
+                return bool(local_enabled.get(self.module_name, False))
+            return True
+        return bool(local_enabled.get(self.module_name, False))
 
-        # 2. Fallback to Local DB
+    def _resolve_target(self, res, dash_cfg: dict) -> tuple[Optional[int], Optional[str]]:
+        """Resolve (channel_id, webhook_url) prioritizing dashboard config over local DB."""
+        local_log_id = res[0] if res else None
+        local_msg_id = res[1] if res else None
+        local_mem_id = res[2] if res else None
+        local_log_wh = res[3] if res else None
+        local_msg_wh = res[4] if res else None
+        local_mem_wh = res[5] if res else None
+
+        dash_log_id = dash_cfg.get("log_channel_id")
+        dash_complex = dash_cfg.get("complex_logs", {})
+        dash_mode = dash_cfg.get("log_mode", "simple")
+
+        target_id = None
+        if dash_mode == "complex" and dash_complex:
+            if self.module_name in _MESSAGE_MODULES:
+                target_id = dash_complex.get("message")
+            elif self.module_name in _MEMBER_MODULES:
+                target_id = dash_complex.get("member")
+            else:
+                target_id = dash_complex.get("system")
+
+        if not target_id:
+            target_id = dash_log_id or local_log_id
+
+        target_wh = local_log_wh
+        if self.module_name in _MESSAGE_MODULES:
+            if local_msg_wh:
+                target_wh = local_msg_wh
+            if not target_id:
+                target_id = local_msg_id
+        elif self.module_name in _MEMBER_MODULES:
+            if local_mem_wh:
+                target_wh = local_mem_wh
+            if not target_id:
+                target_id = local_mem_id
+
+        return (int(target_id) if target_id else None), target_wh
+
+    async def get_log_channel(self, guild: discord.Guild) -> Optional[discord.TextChannel]:
+        dash_cfg = self.bot.config_sync.get(guild.id) if hasattr(self.bot, "config_sync") else {}
         res = await get_guild_settings(guild.id)
-        if not res or not res[0]:
-             return None
-        
-        log_id, msg_id, mem_id = res[0], res[1], res[2]
-        enabled_modules = res[6]
-        
-        if not enabled_modules.get(self._normalized_name, False):
+        local_enabled = res[6] if res else {}
+        if not self._is_module_enabled(local_enabled, dash_cfg):
             return None
-            
-        # Routing Logic
-        target_id = log_id # Default to server-logs
-        
-        if self.module_name in ["MessageDelete", "MessageEdit"]:
-            if msg_id: target_id = msg_id
-        elif self.module_name in [
-            "MemberJoin", "MemberLeave", "MemberBan", "VoiceState", "NicknameUpdate", "MemberKick", "TimeoutUpdate"
-            ]:
-            if mem_id: target_id = mem_id
-            
-        # Fallback Logic:
-        # 1. Try Specific Channel
-        channel = None
-        if target_id:
-            channel = guild.get_channel(target_id)
-            
-        # 2. If Specific Channel is missing/deleted, try Generic Server Log (log_id)
-        if not channel and log_id and log_id != target_id:
-             channel = guild.get_channel(log_id)
-             
-        # 3. If Generic Channel is also missing, fail safely (return None)
+
+        target_id, _ = self._resolve_target(res, dash_cfg)
+        channel = guild.get_channel(target_id) if target_id else None
+        if not channel and res and res[0] and res[0] != target_id:
+            channel = guild.get_channel(res[0])
         return channel
 
     async def log_event(self, guild: discord.Guild, embed: discord.Embed, suspicious: bool = False):
         try:
-            # 1. Fetch Local Settings for Fallback & Webhooks
             res = await get_guild_settings(guild.id)
-            local_log_id = res[0] if res else None
-            local_msg_id = res[1] if res else None
-            local_mem_id = res[2] if res else None
-            local_log_wh = res[3] if res else None
-            local_msg_wh = res[4] if res else None
-            local_mem_wh = res[5] if res else None
             local_enabled = res[6] if res else {}
+            dash_cfg = self.bot.config_sync.get(guild.id) if hasattr(self.bot, "config_sync") else {}
 
-            # 2. Check Dashboard Config
-            dash_cfg = {}
-            if hasattr(self.bot, "config_sync"):
-                dash_cfg = self.bot.config_sync.get(guild.id)
-            
-            dash_log_id = dash_cfg.get("log_channel_id")
-            dash_complex = dash_cfg.get("complex_logs", {})
-            dash_enabled = dash_cfg.get("enabled_modules", {})
-            dash_mode = dash_cfg.get("log_mode", "simple")
+            if not self._is_module_enabled(local_enabled, dash_cfg):
+                log.trace(f"[{self.module_name}] Blocked: Disabled in config.")
+                return
 
-            # Module Enablement Check (Combined)
-            # If the dashboard has config for this guild, it is the authority.
-            # If the dashboard has NO config (empty dict), fall back to local DB only.
-            if dash_cfg:
-                # Dashboard has config — use it as authority
-                if dash_enabled.get(self._normalized_name) is False:
-                    log.trace(f"[{self.module_name}] Blocked: Disabled in Dashboard.")
-                    return
-                # If dashboard doesn't mention this module, check local as fallback
-                if self._normalized_name not in dash_enabled:
-                    if not local_enabled.get(self.module_name, False):
-                        log.trace(f"[{self.module_name}] Blocked: Not in Dashboard, disabled in Local DB.")
-                        return
-            else:
-                # No dashboard config — local DB is sole authority
-                if not local_enabled.get(self.module_name, False):
-                    log.trace(f"[{self.module_name}] Blocked: Disabled in Local DB (no dashboard config).")
-                    return
-
-            # 3. Routing Logic (Prioritize Dashboard)
-            target_id = None
-            target_wh = None
-            
-            if dash_mode == "complex" and dash_complex:
-                if self.module_name in ["MessageDelete", "MessageEdit"]:
-                    target_id = dash_complex.get("message")
-                elif self.module_name in [
-                    "MemberJoin", "MemberLeave", "MemberBan", "VoiceState", "NicknameUpdate", "MemberKick", "TimeoutUpdate"
-                ]:
-                    target_id = dash_complex.get("member")
-                else:
-                    target_id = dash_complex.get("system")
-            
-            if not target_id:
-                target_id = dash_log_id or local_log_id
-            
-            # Webhook Routing (Dashboard doesn't support webhooks yet, so use local)
-            target_wh = local_log_wh
-            if self.module_name in ["MessageDelete", "MessageEdit"]:
-                if local_msg_wh: target_wh = local_msg_wh
-                if not target_id: target_id = local_msg_id
-            elif self.module_name in [
-                "MemberJoin", "MemberLeave", "MemberBan", "VoiceState", "NicknameUpdate", "MemberKick", "TimeoutUpdate"
-            ]:
-                if local_mem_wh: target_wh = local_mem_wh
-                if not target_id: target_id = local_mem_id
+            target_id, target_wh = self._resolve_target(res, dash_cfg)
 
             if suspicious:
                 embed.color = discord.Color.dark_red()
                 embed.title = f"⚠️ Suspicious Activity: {embed.title}"
+
+            _clamp_embed(embed)
                 
             sent_successfully = False
             
@@ -272,7 +271,7 @@ class BaseLogger(commands.Cog):
 
             # Fallback to Channel
             if not sent_successfully and target_id:
-                channel = guild.get_channel(int(target_id))
+                channel = guild.get_channel(target_id)
                 if channel:
                     await send_with_backoff(lambda: channel.send(embed=embed))
                     sent_successfully = True
@@ -282,12 +281,11 @@ class BaseLogger(commands.Cog):
                 return
 
             # DB Persist (only if we successfully sent)
-            if sent_successfully:
-                content = f"{embed.title}: {embed.description}"
-                if embed.fields:
-                    content += " | " + " | ".join([f"{f.name}: {f.value}" for f in embed.fields])
-                
-                await add_log(guild.id, self.module_name, content)
+            content = f"{embed.title}: {embed.description}"
+            if embed.fields:
+                content += " | " + " | ".join([f"{f.name}: {f.value}" for f in embed.fields])
+            
+            await add_log(guild.id, self.module_name, content)
                 
         except discord.errors.Forbidden:
             log.error(f"Forbidden to send log in {guild.name}, bot may have been kicked")

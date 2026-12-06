@@ -107,8 +107,8 @@ class ChannelUpdate(BaseLogger):
         # --- Text channel specific ---
         if isinstance(before, discord.TextChannel) and isinstance(after, discord.TextChannel):
             if before.topic != after.topic:
-                b_topic = before.topic or "*None*"
-                a_topic = after.topic or "*None*"
+                b_topic = (before.topic or "*None*")[:480]
+                a_topic = (after.topic or "*None*")[:480]
                 fields.append(("Topic", f"**Before:** {b_topic}\n**After:** {a_topic}", False))
 
             if before.slowmode_delay != after.slowmode_delay:
@@ -120,8 +120,13 @@ class ChannelUpdate(BaseLogger):
             if before.default_auto_archive_duration != after.default_auto_archive_duration:
                 fields.append(("Auto-Archive Duration", f"`{before.default_auto_archive_duration}m` → `{after.default_auto_archive_duration}m`", True))
 
-        # --- Voice channel specific ---
-        elif isinstance(before, discord.VoiceChannel) and isinstance(after, discord.VoiceChannel):
+        # --- Voice / Stage channel specific ---
+        elif isinstance(before, (discord.VoiceChannel, discord.StageChannel)) and isinstance(after, (discord.VoiceChannel, discord.StageChannel)):
+            if getattr(before, "topic", None) != getattr(after, "topic", None):
+                b_topic = (getattr(before, "topic", None) or "*None*")[:480]
+                a_topic = (getattr(after, "topic", None) or "*None*")[:480]
+                fields.append(("Topic", f"**Before:** {b_topic}\n**After:** {a_topic}", False))
+
             if before.bitrate != after.bitrate:
                 fields.append(("Bitrate", f"`{before.bitrate // 1000}kbps` → `{after.bitrate // 1000}kbps`", True))
 
@@ -141,8 +146,8 @@ class ChannelUpdate(BaseLogger):
         # --- Forum channel specific ---
         elif isinstance(before, discord.ForumChannel) and isinstance(after, discord.ForumChannel):
             if before.topic != after.topic:
-                b_topic = before.topic or "*None*"
-                a_topic = after.topic or "*None*"
+                b_topic = (before.topic or "*None*")[:480]
+                a_topic = (after.topic or "*None*")[:480]
                 fields.append(("Guidelines", f"**Before:** {b_topic}\n**After:** {a_topic}", False))
 
             if before.slowmode_delay != after.slowmode_delay:
@@ -182,12 +187,12 @@ class ChannelUpdate(BaseLogger):
             return
 
         self._processing_guilds.add(guild_id)
-        
-        # Wait for all ripple events to arrive (Discord usually sends them in a burst)
-        await asyncio.sleep(1.5)
-        
-        updates = self._pos_update_queue.pop(guild_id, [])
-        self._processing_guilds.remove(guild_id)
+        try:
+            # Wait for all ripple events to arrive (Discord usually sends them in a burst)
+            await asyncio.sleep(1.5)
+            updates = self._pos_update_queue.pop(guild_id, [])
+        finally:
+            self._processing_guilds.discard(guild_id)
         
         if not updates:
             return
@@ -236,6 +241,77 @@ class ChannelUpdate(BaseLogger):
                     fields=[("Position", f"`{b.position}` → `{a.position}`", True)]
                 )
                 await self.log_event(a.guild, embed)
-        
+
+    @commands.Cog.listener()
+    async def on_guild_channel_pins_update(self, channel, last_pin):
+        guild = getattr(channel, "guild", None)
+        if not guild or not await self.should_log(guild, channel=channel):
+            return
+
+        executor = None
+        action_label = "Pins Updated"
+        try:
+            async for entry in guild.audit_logs(limit=3):
+                if entry.action in (discord.AuditLogAction.message_pin, discord.AuditLogAction.message_unpin):
+                    extra_ch = getattr(entry.extra, "channel", None)
+                    if extra_ch and extra_ch.id == channel.id:
+                        if abs((discord.utils.utcnow() - entry.created_at).total_seconds()) < 15:
+                            executor = entry.user
+                            action_label = "Message Pinned" if entry.action == discord.AuditLogAction.message_pin else "Message Unpinned"
+                            break
+        except discord.Forbidden:
+            pass
+
+        fields = []
+        if executor:
+            fields.append(("By", executor.mention, True))
+
+        embed = EmbedBuilder.info(
+            title=action_label,
+            description=f"Pinned messages updated in {channel.mention}.",
+            fields=fields
+        )
+        await self.log_event(guild, embed)
+
+    @commands.Cog.listener()
+    async def on_stage_instance_create(self, stage_instance: discord.StageInstance):
+        if not await self.should_log(stage_instance.guild, channel=stage_instance.channel):
+            return
+        ch = stage_instance.channel.mention if stage_instance.channel else f"<#{stage_instance.channel_id}>"
+        embed = EmbedBuilder.success(
+            title="Stage Started",
+            description=f"Stage started in {ch}: **{stage_instance.topic}**"
+        )
+        await self.log_event(stage_instance.guild, embed)
+
+    @commands.Cog.listener()
+    async def on_stage_instance_delete(self, stage_instance: discord.StageInstance):
+        if not await self.should_log(stage_instance.guild, channel=stage_instance.channel):
+            return
+        ch = stage_instance.channel.mention if stage_instance.channel else f"<#{stage_instance.channel_id}>"
+        embed = EmbedBuilder.error(
+            title="Stage Ended",
+            description=f"Stage ended in {ch}: **{stage_instance.topic}**"
+        )
+        await self.log_event(stage_instance.guild, embed)
+
+    @commands.Cog.listener()
+    async def on_stage_instance_update(self, before: discord.StageInstance, after: discord.StageInstance):
+        if not await self.should_log(after.guild, channel=after.channel):
+            return
+        changes = []
+        if before.topic != after.topic:
+            changes.append(f"Topic: `{before.topic}` → `{after.topic}`")
+        if before.privacy_level != after.privacy_level:
+            changes.append(f"Privacy: `{before.privacy_level.name}` → `{after.privacy_level.name}`")
+        if not changes:
+            return
+        ch = after.channel.mention if after.channel else f"<#{after.channel_id}>"
+        embed = EmbedBuilder.warning(
+            title="Stage Updated",
+            description=f"Stage updated in {ch}\n" + "\n".join(changes)
+        )
+        await self.log_event(after.guild, embed)
+
 async def setup(bot: commands.Bot):
     await bot.add_cog(ChannelUpdate(bot))

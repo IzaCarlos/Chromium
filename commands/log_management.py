@@ -12,7 +12,7 @@ MODULES = [
     "MessageDelete", "MessageEdit", "MemberJoin", "MemberLeave", 
     "VoiceState", "RoleUpdate", "ChannelUpdate", "ErrorLogger",
     "MemberBan", "GuildUpdate", "EmojiUpdate", "MemberKick", "NicknameUpdate",
-    "TimeoutUpdate", "WebhookUpdate", "InviteUpdate", "AutoLog"
+    "TimeoutUpdate", "WebhookUpdate", "InviteUpdate", "AutoLog", "AutomodUpdate"
 ]
 
 # Module information for /log info command
@@ -101,6 +101,11 @@ MODULE_INFO = {
         "description": "Automatically restores and protects log entries from being deleted in log channels.",
         "events": ["on_message_delete"],
         "channel": "(Same as deleted message)"
+    },
+    "AutomodUpdate": {
+        "description": "Logs AutoMod rule changes and AutoMod rule triggers.",
+        "events": ["on_automod_rule_create", "on_automod_rule_update", "on_automod_rule_delete", "on_automod_action"],
+        "channel": "server-logs"
     }
 }
 

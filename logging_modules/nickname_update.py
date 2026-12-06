@@ -17,7 +17,7 @@ class NicknameUpdate(BaseLogger):
         def get_name_display(member, nick):
             if nick:
                 return f"{nick} (Nickname)"
-            return f"{member.name} (Global)"
+            return f"{member.display_name} (Global)"
 
         embed = EmbedBuilder.build(
             title="Name/Nickname Changed",

@@ -37,7 +37,10 @@ class RestorationView(discord.ui.View):
         # Disable buttons
         for child in self.children:
             child.disabled = True
-        await interaction.message.edit(view=self)
+        try:
+            await interaction.message.edit(view=self)
+        except discord.HTTPException:
+            pass
 
     @discord.ui.button(label="Start Fresh", style=discord.ButtonStyle.red, emoji="🆕")
     async def fresh_button(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -47,7 +50,7 @@ class RestorationView(discord.ui.View):
                 "Unauthorized",
                 "Only the guild owner can perform this action."
             )
-            await interaction.followup.send(embed=embed)
+            await interaction.followup.send(embed=embed, ephemeral=True)
             return
 
         await hard_delete_guild_settings(self.guild_id)
@@ -62,7 +65,10 @@ class RestorationView(discord.ui.View):
         # Disable buttons
         for child in self.children:
             child.disabled = True
-        await interaction.message.edit(view=self)
+        try:
+            await interaction.message.edit(view=self)
+        except discord.HTTPException:
+            pass
 
 class GuildEvents(commands.Cog):
     def __init__(self, bot: commands.Bot):
@@ -95,11 +101,13 @@ class GuildEvents(commands.Cog):
             return
 
         # Find a channel to send the prompt to
+        me = guild.me
+        if not me:
+            return
         target_channel = guild.system_channel
-        if not target_channel or not target_channel.permissions_for(guild.me).send_messages:
-            # Try to find general or any text channel
+        if not target_channel or not target_channel.permissions_for(me).send_messages:
             for channel in guild.text_channels:
-                if channel.permissions_for(guild.me).send_messages:
+                if channel.permissions_for(me).send_messages:
                     target_channel = channel
                     break
         
@@ -115,7 +123,10 @@ class GuildEvents(commands.Cog):
             footer="These settings will be permanently deleted in 60 days if not restored."
         )
         
-        await target_channel.send(embed=embed, view=view)
+        try:
+            await target_channel.send(embed=embed, view=view)
+        except discord.HTTPException as e:
+            log.warning(f"Failed to send restoration prompt in {guild.name}: {e}")
 
 async def setup(bot: commands.Bot):
     await bot.add_cog(GuildEvents(bot))

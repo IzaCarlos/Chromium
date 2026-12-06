@@ -130,8 +130,10 @@ class EventQueue:
                     
                 elif e.status in (401, 403, 404, 410): # Fatal Errors
                     log.warning(f"[Queue] Fatal error {e.status} (Forbidden/Not Found/Gone). Stopping.")
-                    # If it was a webhook, mark as failed
+                    # If it was a webhook, mark as failed (bounded)
                     if event.webhook_url:
+                        if len(self._failed_webhooks) >= 500:
+                            self._failed_webhooks.clear()
                         self._failed_webhooks.add(event.webhook_url)
                     return False
                     

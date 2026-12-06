@@ -1,7 +1,9 @@
 import asyncio
 from discord.ext import commands, tasks
 from database.core import db
+from logging_modules.base import prune_list_cache
 from utils.logger import get_logger
+from utils.suspicious import suspicious_detector
 
 log = get_logger()
 
@@ -9,9 +11,17 @@ class CleanupService(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self.cleanup_task.start()
+        self.memory_cleanup_task.start()
 
     def cog_unload(self):
         self.cleanup_task.cancel()
+        self.memory_cleanup_task.cancel()
+
+    @tasks.loop(minutes=30)
+    async def memory_cleanup_task(self):
+        """Prune expired in-memory trackers and list caches."""
+        suspicious_detector.cleanup_expired(max_age_seconds=3600.0)
+        prune_list_cache()
 
     @tasks.loop(hours=24)
     async def cleanup_task(self):

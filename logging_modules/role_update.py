@@ -6,6 +6,8 @@ from utils.embed_builder import EmbedBuilder
 class RoleUpdate(BaseLogger):
     @commands.Cog.listener()
     async def on_guild_role_create(self, role: discord.Role):
+        if not await self.should_log(role.guild):
+            return
         embed = EmbedBuilder.success(
             title="Role Created",
             description=f"Role {role.mention} (`{role.name}`) was created."
@@ -14,6 +16,8 @@ class RoleUpdate(BaseLogger):
 
     @commands.Cog.listener()
     async def on_guild_role_delete(self, role: discord.Role):
+        if not await self.should_log(role.guild):
+            return
         embed = EmbedBuilder.error(
             title="Role Deleted",
             description=f"Role `{role.name}` was deleted."
@@ -22,6 +26,8 @@ class RoleUpdate(BaseLogger):
 
     @commands.Cog.listener()
     async def on_guild_role_update(self, before: discord.Role, after: discord.Role):
+        if not await self.should_log(after.guild):
+            return
         changes = []
         
         # 1. Name changes
@@ -67,9 +73,13 @@ class RoleUpdate(BaseLogger):
             if "administrator: false -> true" in lower_perms or "manage_guild: false -> true" in lower_perms:
                suspicious = True
 
+        desc = f"Role {after.mention} was updated.\n\n" + "\n".join(changes)
+        if len(desc) > 4096:
+            desc = desc[:4093] + "..."
+
         embed = EmbedBuilder.warning(
             title="Role Updated",
-            description=f"Role {after.mention} was updated.\n\n" + "\n".join(changes)
+            description=desc
         )
         await self.log_event(after.guild, embed, suspicious=suspicious)
 
@@ -95,9 +105,13 @@ class RoleUpdate(BaseLogger):
         for role in removed_roles:
             changes.append(f"**Removed:** {role.mention}")
             
+        desc = f"Roles updated for {after.mention}.\n\n" + "\n".join(changes)
+        if len(desc) > 4096:
+            desc = desc[:4093] + "..."
+
         embed = EmbedBuilder.build(
             title="Member Roles Updated",
-            description=f"Roles updated for {after.mention}.\n\n" + "\n".join(changes),
+            description=desc,
             footer=f"User ID: {after.id}"
         )
         

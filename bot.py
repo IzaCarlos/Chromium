@@ -42,8 +42,9 @@ class Chromium(commands.AutoShardedBot):
             command_prefix="cr!", # Fallback, we mainly use slash commands
             intents=intents,
             help_command=None,
-            max_messages=200, # Enough for on_message_edit before/after; default 1000 is wasteful
-            member_cache_flags=discord.MemberCacheFlags(joined=True), # Only cache members as they join; avoids pre-loading full guild rosters
+            max_messages=100, # Enough for recent edit/delete without bloating RAM
+            member_cache_flags=discord.MemberCacheFlags(joined=True),
+            chunk_guilds_at_startup=False, # Avoid requesting full offline member rosters at startup
             shard_count=shared_config.SHARD_COUNT if shared_config.SHARD_COUNT > 1 else None
         )
         self.start_time = time.time()
@@ -203,6 +204,9 @@ class Chromium(commands.AutoShardedBot):
         await self.wait_until_ready()
         # Wait for the first bulk pull to complete so we know what's already on the dashboard
         await asyncio.sleep(15) 
+        
+        if not getattr(self, "config_sync", None) or not self.config_sync.enabled or self.config_sync._consecutive_failures > 0:
+            return
         
         from database.queries import get_all_guild_settings_full
         all_local_guilds = await get_all_guild_settings_full()

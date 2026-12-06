@@ -81,7 +81,7 @@ class Setup(commands.Cog):
             "ChannelUpdate": True, "ErrorLogger": True, "MemberBan": True,
             "GuildUpdate": True, "EmojiUpdate": True, "MemberKick": True,
             "NicknameUpdate": True, "TimeoutUpdate": True, "WebhookUpdate": True,
-            "InviteUpdate": True, "RolePermissionUpdate": True
+            "InviteUpdate": True, "RolePermissionUpdate": True, "AutomodUpdate": True
         }
         
         # Disable modules with missing permissions
@@ -209,7 +209,7 @@ class Setup(commands.Cog):
                 "ChannelUpdate": True, "ErrorLogger": True, "MemberBan": True,
                 "GuildUpdate": True, "EmojiUpdate": True, "MemberKick": True,
                 "NicknameUpdate": True, "TimeoutUpdate": True, "WebhookUpdate": True,
-                "InviteUpdate": True, "RolePermissionUpdate": True
+                "InviteUpdate": True, "RolePermissionUpdate": True, "AutomodUpdate": True
             }
             
             # Disable modules with missing permissions
